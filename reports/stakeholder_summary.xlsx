@@ -1,0 +1,80 @@
+import sqlite3
+from pathlib import Path
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+DB_PATH = ROOT / "database" / "foodwatch.db"
+OUTPUT = ROOT / "reports" / "stakeholder_summary.xlsx"
+
+if not DB_PATH.exists():
+    raise FileNotFoundError(f"Database not found: {DB_PATH}")
+
+with sqlite3.connect(DB_PATH) as conn:
+    tables = pd.read_sql_query(
+        "SELECT name FROM sqlite_master WHERE type='table'",
+        conn
+    )["name"].tolist()
+
+    if "crop_observations" not in tables:
+        raise ValueError("The crop_observations table is missing.")
+
+    kpis = pd.read_sql_query("""
+        SELECT
+            COUNT(*) AS total_observations,
+            COUNT(DISTINCT country) AS countries_covered,
+            COUNT(DISTINCT product) AS crop_types,
+            MIN(harvest_year) AS earliest_harvest_year,
+            MAX(harvest_year) AS latest_harvest_year,
+            ROUND(AVG(yield), 2) AS average_recorded_yield
+        FROM crop_observations
+    """, conn)
+
+    country_summary = pd.read_sql_query("""
+        SELECT
+            country,
+            COUNT(*) AS observations,
+            COUNT(DISTINCT product) AS crop_types,
+            ROUND(SUM(production), 2) AS recorded_production,
+            ROUND(AVG(yield), 2) AS average_recorded_yield
+        FROM crop_observations
+        GROUP BY country
+        ORDER BY recorded_production DESC
+    """, conn)
+
+    if "agricultural_screening_priorities" in tables:
+        regional_priorities = pd.read_sql_query("""
+            SELECT *
+            FROM agricultural_screening_priorities
+            ORDER BY screening_priority_score DESC
+        """, conn)
+    else:
+        regional_priorities = pd.DataFrame({
+            "Note": [
+                "The agricultural_screening_priorities table was not found."
+            ]
+        })
+
+with pd.ExcelWriter(OUTPUT, engine="openpyxl") as writer:
+    kpis.to_excel(writer, sheet_name="KPI Summary", index=False)
+    country_summary.to_excel(
+        writer, sheet_name="Country Summary", index=False
+    )
+    regional_priorities.to_excel(
+        writer, sheet_name="Regional Priorities", index=False
+    )
+
+    for sheet in writer.sheets.values():
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+
+        for column_cells in sheet.columns:
+            max_length = max(
+                len(str(cell.value or "")) for cell in column_cells
+            )
+            sheet.column_dimensions[
+                column_cells[0].column_letter
+            ].width = min(max_length + 3, 35)
+
+print("Excel stakeholder workbook created:")
+print(OUTPUT)
+print("Sheets: KPI Summary, Country Summary, Regional Priorities")
